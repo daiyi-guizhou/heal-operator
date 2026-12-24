@@ -36,7 +36,6 @@ import (
 
 // 状态机常量（HealActionStatus.Phase）
 const (
-	phasePending     = "Pending"
 	phaseRunning     = "Running"
 	phaseSucceeded   = "Succeeded"
 	phaseFailed      = "Failed"
@@ -143,11 +142,10 @@ func (r *HealActionReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// ⑪ 收尾：留下审计证据
-	ha.Status.PreviousTag = oldTag
 	if r.Recorder != nil {
 		r.Recorder.Eventf(&ha, "Normal", "RolledBack", "rolled back %s container %s to %s (was %s)", key, containerName, targetTag, oldTag)
 	}
-	return ctrl.Result{}, r.succeed(ctx, &ha)
+	return ctrl.Result{}, r.succeed(ctx, &ha, oldTag)
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -190,10 +188,11 @@ func (r *HealActionReconciler) setRunning(ctx context.Context, ha *healv1alpha1.
 }
 
 // succeed 写入成功终态与 Condition
-func (r *HealActionReconciler) succeed(ctx context.Context, ha *healv1alpha1.HealAction) error {
+func (r *HealActionReconciler) succeed(ctx context.Context, ha *healv1alpha1.HealAction, previousTag string) error {
 	base := ha.DeepCopy()
 	ha.Status.Phase = phaseSucceeded
 	ha.Status.Reason = "Applied"
+	ha.Status.PreviousTag = previousTag
 	ha.Status.Attempts++
 	meta.SetStatusCondition(&ha.Status.Conditions, metav1.Condition{
 		Type:               "Applied",

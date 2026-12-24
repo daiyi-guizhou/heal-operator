@@ -4,15 +4,23 @@
 
 ## 项目说明
 
-给 K8s 加一层「声明式自愈工单」——告警或人工创建一张 `HealAction` CR（声明对哪个资源做什么动作），Controller 通过 list-watch 发现后执行动作，并把 `Pending → Running → Succeeded` 的状态写回 CR 供审计。
+给 K8s 加一层「声明式自愈工单」——告警或人工创建一张 `HealAction` CR（声明对哪个资源做什么动作），Controller 通过 list-watch 发现后执行动作，并把 `空 → Running → Succeeded / Failed / Skipped / Interrupted` 的状态写回 CR 供审计（一次性工单，终态不再重做；`Pending` 未使用）。
 
 - **CRD**：`HealAction`（`heal.daiyi.io/v1alpha1`），定义 `spec`（期望）与 `status`（结果）
 - **作用对象**：刻意收窄到 Deployment；PV/PVC 等数据面资源明确不碰
 - **动作**：`rollback` / `label` / `scale`（P0 第一个动作实现 `rollback`：工单显式写 `targetTag`，改 Deployment 容器镜像触发滚动更新，回滚发版后的坏代码）
 - **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一
-- **当前状态**：P0 开发中（CRD 字段与 Reconcile 逻辑尚未填充）
+- **当前状态**：`HealAction` 字段与 `rollback` 动作已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 已与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`status.phase=Succeeded`、`previousTag=latest`）
 
-> 设计取舍、对标项目、伪代码与面试口径见 `D:\project\learning_tracker\00_主线_换工作\P0_实现设计_对标与认知澄清.md`；CRD 从零怎么写见同目录 `CRD编写教学_从浅到深.md`；本机开发步骤见 `P0_第一周操作卡.md`。
+> 设计取舍、对标项目、伪代码与面试口径见 `D:\project\learning_tracker\00_主线_换工作\P0_实现设计_对标与认知澄清.md`；CRD 从零怎么写见同目录 `CRD编写教学_从浅到深.md`；本机开发步骤见 `P0_第一周操作卡.md`；与 `k8s_cicd` 的联动契约与端到端验证见同目录 `P0_与k8s_cicd联动.md`。
+
+## 与 k8s_cicd 的联动
+
+`k8s_cicd`（`D:\project\k8s_cicd\k8s_cicd`）是发版与监控控制台，`heal-operator` 是它的下游自愈执行器，两者通过 `HealAction` CR 对接：
+
+- `k8s_cicd` 的 `AppProject.app_name` / `namespace` → `spec.target.name` / `.namespace`；`DeployHistory` 上一个成功 `tag` → `spec.action.params.targetTag`（**显式写 tag**，不由本 Controller 查历史）；`alerts.yml` 的告警名 → `spec.alertName`。
+- 当前示例工单 `config/samples/heal_v1alpha1_healaction.yaml` 指向 `k8s_cicd` 的演示 Deployment `prd/prd-app`（容器 `nginx`），用于 P0 端到端验证。
+- 按 P0 红线，当前**只做契约层联动**，不改 `k8s_cicd` 的 Alertmanager / 后端代码；L2 告警 webhook、L3 控制台入口留到 P1/P2。详见 `P0_与k8s_cicd联动.md`。
 
 ## 快速开始
 
@@ -34,12 +42,16 @@ export KUBECONFIG=/d/project/heal-operator/hack/kubeconfig-local.kubeconfig
 kubectl get nodes
 ```
 
-**2. 改完 `api/v1alpha1/healaction_types.go` 后重新生成 CRD 与深拷贝代码：**
+**2. 改完 `api/v1alpha1/healaction_types.go` 后重新生成 CRD、深拷贝代码与 RBAC：**
 
 ```bash
 cd /d/project/heal-operator
+# 深拷贝代码（marker 在 api/v1alpha1）
 "$HOME/go/bin/controller-gen" "object:headerFile=hack/boilerplate.go.txt,year=2026" "paths=./api/v1alpha1"
-"$HOME/go/bin/controller-gen" "rbac:roleName=manager-role" crd webhook "paths=./api/v1alpha1" "output:crd:artifacts:config=config/crd/bases"
+# CRD YAML（类型定义在 api/v1alpha1）
+"$HOME/go/bin/controller-gen" crd webhook "paths=./api/v1alpha1" "output:crd:artifacts:config=config/crd/bases"
+# RBAC（+kubebuilder:rbac marker 在 internal/controller/healaction_controller.go）
+"$HOME/go/bin/controller-gen" "rbac:roleName=manager-role" "paths=./internal/controller"
 go build ./...
 go test ./... 2>&1 | tail -20
 ```
@@ -125,7 +137,7 @@ make undeploy
 | `internal/controller/healaction_controller.go` | 写 Reconcile 业务逻辑（干活的地方） |
 | `internal/controller/healaction_controller_test.go` | 写 fake-client 单测（≥3 个 case） |
 | `config/samples/heal_v1alpha1_healaction.yaml` | 填一张真实工单，用于 `kubectl apply` 测试 |
-| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式） |
+| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式），仍待填写 |
 
 ### 二、自动生成、绝对不要手改（2 个）
 
@@ -154,7 +166,7 @@ make undeploy
 
 ### 五、测试脚手架
 
-- `internal/controller/suite_test.go`：envtest 测试环境初始化（Windows 上 `go test` 会因依赖冲突编译失败，见操作卡）
+- `internal/controller/suite_test.go`：`newTestScheme()` 提供单测用 Scheme。原 kubebuilder 的 envtest 脚手架已移除——Windows 上 controller-runtime v0.25 的 envtest 存在 `signal_windows.go` 冲突，改用 fake client 单测，`go test ./...` 已全绿
 - `test/e2e/`、`test/utils/`：kubebuilder 生成的 e2e 测试骨架，P0 不用
 
 ### 六、构建 / 工具 / CI 配置（完全不用管）

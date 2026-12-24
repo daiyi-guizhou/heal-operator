@@ -66,7 +66,7 @@ type HealActionParams struct {
 
 // HealActionStatus 记录"实际怎么样"（观测态，由 Controller 写）
 type HealActionStatus struct {
-	// 状态机：Pending / Running / Succeeded / Failed / Skipped / Interrupted
+	// 状态机：空（创建时未设）/ Running / Succeeded / Failed / Skipped / Interrupted；Pending 预留未使用
 	// +optional
 	Phase string `json:"phase,omitempty"`
 

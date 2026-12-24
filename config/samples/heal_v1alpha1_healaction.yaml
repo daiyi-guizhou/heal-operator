@@ -4,6 +4,17 @@ metadata:
   labels:
     app.kubernetes.io/name: heal-operator
     app.kubernetes.io/managed-by: kustomize
-  name: healaction-sample
+  name: rollback-prd-app-nginx
+  namespace: prd
 spec:
-  # TODO(user): Add fields here
+  alertName: HighErrorRate
+  target:
+    kind: Deployment
+    namespace: prd
+    name: prd-app
+  action:
+    type: rollback
+    params:
+      container: nginx
+      targetTag: "1.27"
+  dryRun: false

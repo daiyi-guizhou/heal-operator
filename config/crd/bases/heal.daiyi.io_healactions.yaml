@@ -173,8 +173,8 @@ spec:
                 description: 最后一次错误（人可读）
                 type: string
               phase:
-                description: 状态机：Pending / Running / Succeeded / Failed / Skipped
-                  / Interrupted
+                description: 状态机：空（创建时未设）/ Running / Succeeded / Failed / Skipped
+                  / Interrupted；Pending 预留未使用
                 type: string
               previousTag:
                 description: 回滚前的镜像 tag，留作审计
