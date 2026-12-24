@@ -8,9 +8,12 @@
 
 - **CRD**：`HealAction`（`heal.daiyi.io/v1alpha1`），定义 `spec`（期望）与 `status`（结果）
 - **作用对象**：刻意收窄到 Deployment；PV/PVC 等数据面资源明确不碰
-- **动作**：`rollback` / `label` / `scale`（P0 第一个动作实现 `rollback`：工单显式写 `targetTag`，改 Deployment 容器镜像触发滚动更新，回滚发版后的坏代码）
-- **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一
-- **当前状态**：`HealAction` 字段与 `rollback` 动作已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 已与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`status.phase=Succeeded`、`previousTag=latest`）
+- **动作**：
+  - `rollback`（已实现）：工单显式写 `targetTag`，改 Deployment 容器镜像触发滚动更新，回滚发版后的坏代码
+  - `scale`（已实现）：工单写 `factor`（如 `"1.5"` 扩容、`"0.5"` 缩容）或显式 `replicas`，通过 Deployment 的 `/scale` 子资源扩缩容；扩容至少 +1、缩容至少保留 1 副本、上限 100
+  - `label`（已实现）：只改 Deployment 对象自身的 `metadata.labels`（如自愈加锁 `heal.daiyi.io/heal-lock=true`），不动 pod template、不触发滚动更新；`params.remove: "true"` 可清除标签；key 只允许 `heal.daiyi.io/` 前缀
+- **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一（诊断结论由开单人写入参数）
+- **当前状态**：`rollback` / `scale` / `label` 均已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`previousTag=latest`；`scale` 扩容 `2→3`、缩容 `3→2`，`previousReplicas` 留痕；`label` 打标/解锁 `heal.daiyi.io/heal-lock`，`previousLabelValue` 留痕，pod template 未变）
 
 > 设计取舍、对标项目、伪代码与面试口径见 `D:\project\learning_tracker\00_主线_换工作\P0_实现设计_对标与认知澄清.md`；CRD 从零怎么写见同目录 `CRD编写教学_从浅到深.md`；本机开发步骤见 `P0_第一周操作卡.md`；与 `k8s_cicd` 的联动契约与端到端验证见同目录 `P0_与k8s_cicd联动.md`。
 
@@ -19,7 +22,8 @@
 `k8s_cicd`（`D:\project\k8s_cicd\k8s_cicd`）是发版与监控控制台，`heal-operator` 是它的下游自愈执行器，两者通过 `HealAction` CR 对接：
 
 - `k8s_cicd` 的 `AppProject.app_name` / `namespace` → `spec.target.name` / `.namespace`；`DeployHistory` 上一个成功 `tag` → `spec.action.params.targetTag`（**显式写 tag**，不由本 Controller 查历史）；`alerts.yml` 的告警名 → `spec.alertName`。
-- 当前示例工单 `config/samples/heal_v1alpha1_healaction.yaml` 指向 `k8s_cicd` 的演示 Deployment `prd/prd-app`（容器 `nginx`），用于 P0 端到端验证。
+- 示例工单 `config/samples/heal_v1alpha1_healaction.yaml`（回滚）、`heal_v1alpha1_healaction_scale_up.yaml`（1.5 倍扩容）、`heal_v1alpha1_healaction_scale_down.yaml`（0.5 倍缩容）、`heal_v1alpha1_healaction_label.yaml`（自愈加锁）、`heal_v1alpha1_healaction_unlabel.yaml`（解锁）均指向 `k8s_cicd` 的演示 Deployment `prd/prd-app`（容器 `nginx`），用于 P0 端到端验证。
+- `label` 的联动点：`heal.daiyi.io/heal-lock=true` 作为发版门禁标记，将来 `k8s_cicd` 的发布流水线在 apply 前检查它，避免自愈期间被新版本覆盖。
 - 按 P0 红线，当前**只做契约层联动**，不改 `k8s_cicd` 的 Alertmanager / 后端代码；L2 告警 webhook、L3 控制台入口留到 P1/P2。详见 `P0_与k8s_cicd联动.md`。
 
 ## 快速开始
@@ -63,9 +67,15 @@ go test ./... 2>&1 | tail -20
 ```bash
 kubectl apply -f config/crd/bases/heal.daiyi.io_healactions.yaml
 kubectl get crd healactions.heal.daiyi.io
-kubectl apply -f config/samples/heal_v1alpha1_healaction.yaml   # 先按你的 spec 填写
-kubectl get healaction <名字> -o yaml                           # 查看 status
+kubectl apply -f config/samples/heal_v1alpha1_healaction.yaml         # 回滚：显式 targetTag
+kubectl apply -f config/samples/heal_v1alpha1_healaction_scale_up.yaml   # 扩容：factor 1.5
+kubectl apply -f config/samples/heal_v1alpha1_healaction_scale_down.yaml # 缩容：factor 0.5
+kubectl apply -f config/samples/heal_v1alpha1_healaction_label.yaml      # 加锁：打 heal.daiyi.io/heal-lock
+kubectl apply -f config/samples/heal_v1alpha1_healaction_unlabel.yaml    # 解锁：remove 该标签
+kubectl get healaction -n prd                                  # 查看 status.phase
 ```
+
+> `scale` 走 `/scale` 子资源，因此 `config/rbac/role.yaml` 需要 `apps/deployments/scale` 的 `get;update;patch` 权限（由 `healaction_controller.go` 的 `+kubebuilder:rbac` 注释生成）。
 
 **4. 直接运行 controller（另一个终端，同样设 KUBECONFIG）：**
 
@@ -136,8 +146,8 @@ make undeploy
 | `api/v1alpha1/healaction_types.go` | 定义 CRD 的 Spec / Status 字段 |
 | `internal/controller/healaction_controller.go` | 写 Reconcile 业务逻辑（干活的地方） |
 | `internal/controller/healaction_controller_test.go` | 写 fake-client 单测（≥3 个 case） |
-| `config/samples/heal_v1alpha1_healaction.yaml` | 填一张真实工单，用于 `kubectl apply` 测试 |
-| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式），仍待填写 |
+| `config/samples/heal_v1alpha1_healaction*.yaml` | 回滚 / 扩容 / 缩容三张真实工单，用于 `kubectl apply` 测试 |
+| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式）与实测事例；第 4 问待 20 次故障注入后填写 |
 
 ### 二、自动生成、绝对不要手改（2 个）
 
@@ -162,7 +172,7 @@ make undeploy
 | `config/manager/manager.yaml` | controller 跑成 Pod 的部署定义 | 不用动 |
 | `config/default/` | 总装配 | 不用动 |
 | `config/prometheus/`、`config/network-policy/`、`config/default/metrics_service.yaml` | 监控指标、网络策略 | P0 完全不用 |
-| `config/samples/kustomization.yaml` | sample 索引 | 不用动 |
+| `config/samples/kustomization.yaml` | sample 索引 | 新增 sample 时登记 |
 
 ### 五、测试脚手架
 

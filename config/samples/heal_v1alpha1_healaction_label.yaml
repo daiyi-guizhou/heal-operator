@@ -1,0 +1,19 @@
+apiVersion: heal.daiyi.io/v1alpha1
+kind: HealAction
+metadata:
+  name: label-lock-prd-app
+  namespace: prd
+spec:
+  # 场景：自愈中加锁，防止 k8s_cicd 发布流水线在自愈期间继续发版覆盖
+  alertName: HighErrorRate
+  target:
+    kind: Deployment
+    namespace: prd
+    name: prd-app
+  action:
+    type: label
+    params:
+      # 只允许 heal.daiyi.io/ 前缀；只改 Deployment 对象 metadata.labels，不动 pod template
+      key: heal.daiyi.io/heal-lock
+      value: "true"
+  dryRun: false

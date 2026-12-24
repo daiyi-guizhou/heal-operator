@@ -1,0 +1,18 @@
+apiVersion: heal.daiyi.io/v1alpha1
+kind: HealAction
+metadata:
+  name: scale-up-prd-app
+  namespace: prd
+spec:
+  # 场景：流量变大、response_time 变长、5xx 增多，确诊 pod 不够用
+  alertName: HighResponseTime
+  target:
+    kind: Deployment
+    namespace: prd
+    name: prd-app
+  action:
+    type: scale
+    params:
+      # 扩到当前副本数的 1.5 倍（至少 +1，上限 100）
+      factor: "1.5"
+  dryRun: false

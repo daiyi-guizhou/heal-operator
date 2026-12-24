@@ -52,14 +52,16 @@ type HealTarget struct {
 
 // HealActionParams 指明动作类型和参数
 type HealActionParams struct {
-	// 预留三种动作，本周只实现 rollback
+	// 三种动作；P0 已实现 rollback、scale 与 label
 	// +kubebuilder:validation:Enum=rollback;label;scale
 	Type string `json:"type"`
 
 	// 动作参数，按 type 区分：
 	//   rollback: {"container":"app", "targetTag":"v1.2.3"}
-	//   label:    {"key":"heal.daiyi.io/quarantine", "value":"true"}
-	//   scale:    {"replicas":"5"}
+	//   scale:    {"factor":"1.5"} 扩容到当前 1.5 倍；{"factor":"0.5"} 缩容到当前一半；
+	//             也可显式写 {"replicas":"6"}，两者互斥
+	//   label:    {"key":"heal.daiyi.io/heal-lock", "value":"true"} 只允许 heal.daiyi.io/ 前缀；
+	//             清除标签写 {"key":"heal.daiyi.io/heal-lock", "remove":"true"}
 	// +optional
 	Params map[string]string `json:"params,omitempty"`
 }
@@ -70,7 +72,7 @@ type HealActionStatus struct {
 	// +optional
 	Phase string `json:"phase,omitempty"`
 
-	// 机器可读的原因：TargetNotFound / Conflict / AlreadyApplied / ImageNotFound ...
+	// 机器可读的原因：TargetNotFound / Conflict / AlreadyApplied / InvalidParams / ScaleFailed ...
 	// +optional
 	Reason string `json:"reason,omitempty"`
 
@@ -85,6 +87,14 @@ type HealActionStatus struct {
 	// 回滚前的镜像 tag，留作审计
 	// +optional
 	PreviousTag string `json:"previousTag,omitempty"`
+
+	// 扩缩容前的副本数，留作审计；0 表示本次不是 scale 动作
+	// +optional
+	PreviousReplicas int32 `json:"previousReplicas,omitempty"`
+
+	// 打标签前的旧标签值，留作审计；空表示之前不存在该标签或本次不是 label 动作
+	// +optional
+	PreviousLabelValue string `json:"previousLabelValue,omitempty"`
 
 	// +listType=map
 	// +listMapKey=type

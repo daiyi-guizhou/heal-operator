@@ -58,11 +58,13 @@ spec:
                     description: |-
                       动作参数，按 type 区分：
                         rollback: {"container":"app", "targetTag":"v1.2.3"}
-                        label:    {"key":"heal.daiyi.io/quarantine", "value":"true"}
-                        scale:    {"replicas":"5"}
+                        scale:    {"factor":"1.5"} 扩容到当前 1.5 倍；{"factor":"0.5"} 缩容到当前一半；
+                                  也可显式写 {"replicas":"6"}，两者互斥
+                        label:    {"key":"heal.daiyi.io/heal-lock", "value":"true"} 只允许 heal.daiyi.io/ 前缀；
+                                  清除标签写 {"key":"heal.daiyi.io/heal-lock", "remove":"true"}
                     type: object
                   type:
-                    description: 预留三种动作，本周只实现 rollback
+                    description: 三种动作；P0 已实现 rollback、scale 与 label
                     enum:
                     - rollback
                     - label
@@ -176,12 +178,19 @@ spec:
                 description: 状态机：空（创建时未设）/ Running / Succeeded / Failed / Skipped
                   / Interrupted；Pending 预留未使用
                 type: string
+              previousLabelValue:
+                description: 打标签前的旧标签值，留作审计；空表示之前不存在该标签或本次不是 label 动作
+                type: string
+              previousReplicas:
+                description: 扩缩容前的副本数，留作审计；0 表示本次不是 scale 动作
+                format: int32
+                type: integer
               previousTag:
                 description: 回滚前的镜像 tag，留作审计
                 type: string
               reason:
                 description: 机器可读的原因：TargetNotFound / Conflict / AlreadyApplied /
-                  ImageNotFound ...
+                  InvalidParams / ScaleFailed ...
                 type: string
             type: object
         required:

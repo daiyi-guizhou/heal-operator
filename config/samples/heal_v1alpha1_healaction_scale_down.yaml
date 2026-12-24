@@ -1,0 +1,17 @@
+apiVersion: heal.daiyi.io/v1alpha1
+kind: HealAction
+metadata:
+  name: scale-down-prd-app
+  namespace: prd
+spec:
+  # 场景：流量回落，按同样倍率缩容（至少保留 1 副本）
+  alertName: LowTraffic
+  target:
+    kind: Deployment
+    namespace: prd
+    name: prd-app
+  action:
+    type: scale
+    params:
+      factor: "0.5"
+  dryRun: false

@@ -1,4 +1,8 @@
 ## Append samples of your project ##
 resources:
 - heal_v1alpha1_healaction.yaml
+- heal_v1alpha1_healaction_scale_up.yaml
+- heal_v1alpha1_healaction_scale_down.yaml
+- heal_v1alpha1_healaction_label.yaml
+- heal_v1alpha1_healaction_unlabel.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

@@ -19,13 +19,17 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +47,16 @@ const (
 	phaseInterrupted = "Interrupted"
 )
 
+// scale 护栏：P0 只做可逆、有上限的扩缩容，避免一次误操作打挂服务或打爆集群
+const (
+	minReplicas    int32   = 1
+	maxReplicas    int32   = 100
+	maxScaleFactor float64 = 5
+)
+
+// label 护栏：只允许本项目的标签前缀，避免误改 app / app.kubernetes.io/* 等被 Service selector 或控制器依赖的标签
+const labelKeyPrefix = "heal.daiyi.io/"
+
 // HealActionReconciler reconciles a HealAction object
 type HealActionReconciler struct {
 	client.Client
@@ -54,12 +68,11 @@ type HealActionReconciler struct {
 // +kubebuilder:rbac:groups=heal.daiyi.io,resources=healactions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=heal.daiyi.io,resources=healactions/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;patch;update
+// +kubebuilder:rbac:groups=apps,resources=deployments/scale,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
-// Reconcile 把 HealAction 的期望态对齐到现实：本周只实现 rollback。
+// Reconcile 把 HealAction 的期望态对齐到现实：P0 已实现 rollback、scale 与 label。
 func (r *HealActionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := logf.FromContext(ctx)
-
 	// ① 取 CR
 	var ha healv1alpha1.HealAction
 	if err := r.Get(ctx, req.NamespacedName, &ha); err != nil {
@@ -75,7 +88,14 @@ func (r *HealActionReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if ha.Status.Phase == phaseRunning {
 		ha.Status.Phase = phaseInterrupted
 		ha.Status.Reason = "ControllerRestarted"
-		return ctrl.Result{}, r.Status().Update(ctx, &ha)
+		if err := r.Status().Update(ctx, &ha); err != nil {
+			// 冲突说明缓存滞后、服务端已进入别的状态；交给后续 watch 事件重新判定，不覆盖
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
 	}
 
 	// ④ 占住 Running（写 status 会再次触发 Reconcile，但会被 ②③ 挡住）
@@ -83,27 +103,37 @@ func (r *HealActionReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, err
 	}
 
-	// ⑤ 校验动作类型与参数
-	if ha.Spec.Action.Type != "rollback" {
+	// ⑤ 按动作类型分派；Controller 只执行工单，不做诊断
+	switch ha.Spec.Action.Type {
+	case "rollback":
+		return ctrl.Result{}, r.reconcileRollback(ctx, &ha)
+	case "scale":
+		return ctrl.Result{}, r.reconcileScale(ctx, &ha)
+	case "label":
+		return ctrl.Result{}, r.reconcileLabel(ctx, &ha)
+	default:
 		return ctrl.Result{}, r.fail(ctx, &ha, "UnsupportedAction", fmt.Errorf("unsupported action type %q", ha.Spec.Action.Type))
 	}
+}
+
+// reconcileRollback 显式写 targetTag → 改 Deployment 容器镜像 → 触发滚动更新
+func (r *HealActionReconciler) reconcileRollback(ctx context.Context, ha *healv1alpha1.HealAction) error {
+	logger := logf.FromContext(ctx)
 	containerName := ha.Spec.Action.Params["container"]
 	targetTag := ha.Spec.Action.Params["targetTag"]
 	if containerName == "" || targetTag == "" {
-		return ctrl.Result{}, r.fail(ctx, &ha, "InvalidParams", fmt.Errorf("rollback requires params.container and params.targetTag"))
+		return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("rollback requires params.container and params.targetTag"))
 	}
 
-	// ⑥ 取目标 Deployment
 	var deploy appsv1.Deployment
 	key := client.ObjectKey{Namespace: ha.Spec.Target.Namespace, Name: ha.Spec.Target.Name}
 	if err := r.Get(ctx, key, &deploy); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.fail(ctx, &ha, "TargetNotFound", err)
+			return r.fail(ctx, ha, "TargetNotFound", err)
 		}
-		return ctrl.Result{}, r.fail(ctx, &ha, "GetTargetFailed", err)
+		return r.fail(ctx, ha, "GetTargetFailed", err)
 	}
 
-	// ⑦ 找到目标容器，拼出新镜像（保留 registry/仓库前缀，只换 tag）
 	idx := -1
 	for i, c := range deploy.Spec.Template.Spec.Containers {
 		if c.Name == containerName {
@@ -112,40 +142,206 @@ func (r *HealActionReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	if idx < 0 {
-		return ctrl.Result{}, r.fail(ctx, &ha, "ContainerNotFound", fmt.Errorf("container %q not found in deployment %s", containerName, key))
+		return r.fail(ctx, ha, "ContainerNotFound", fmt.Errorf("container %q not found in deployment %s", containerName, key))
 	}
 	oldImage := deploy.Spec.Template.Spec.Containers[idx].Image
 	newImage, oldTag, err := replaceImageTag(oldImage, targetTag)
 	if err != nil {
-		return ctrl.Result{}, r.fail(ctx, &ha, "InvalidImage", err)
+		return r.fail(ctx, ha, "InvalidImage", err)
 	}
 
-	// ⑧ 幂等：当前镜像已是目标 tag → 跳过，不重复 patch
+	// 幂等：当前镜像已是目标 tag → 跳过，不重复 patch
 	if oldImage == newImage {
-		return ctrl.Result{}, r.skip(ctx, &ha, "AlreadyApplied")
+		return r.skip(ctx, ha, "AlreadyApplied")
 	}
 
-	// ⑨ dry-run：只算 diff，不真的改
 	if ha.Spec.DryRun {
 		logger.Info("dry-run: would rollback", "image", oldImage, "to", newImage)
-		return ctrl.Result{}, r.skip(ctx, &ha, "DryRun")
+		return r.skip(ctx, ha, "DryRun")
 	}
 
-	// ⑩ 执行：只 patch pod template 里那一个容器的 image，不动其他字段
+	// 只 patch pod template 里那一个容器的 image，不动其他字段
 	base := deploy.DeepCopy()
 	deploy.Spec.Template.Spec.Containers[idx].Image = newImage
 	if err := r.Patch(ctx, &deploy, client.MergeFrom(base)); err != nil {
 		if apierrors.IsConflict(err) {
-			return ctrl.Result{}, r.fail(ctx, &ha, "Conflict", err) // 冲突不重试
+			return r.fail(ctx, ha, "Conflict", err) // 冲突不重试
 		}
-		return ctrl.Result{}, r.fail(ctx, &ha, "PatchFailed", err)
+		return r.fail(ctx, ha, "PatchFailed", err)
 	}
 
-	// ⑪ 收尾：留下审计证据
 	if r.Recorder != nil {
-		r.Recorder.Eventf(&ha, "Normal", "RolledBack", "rolled back %s container %s to %s (was %s)", key, containerName, targetTag, oldTag)
+		r.Recorder.Eventf(ha, "Normal", "RolledBack", "rolled back %s container %s to %s (was %s)", key, containerName, targetTag, oldTag)
 	}
-	return ctrl.Result{}, r.succeed(ctx, &ha, oldTag)
+	return r.succeed(ctx, ha, appliedRecord{previousTag: oldTag, reason: "RolledBack"})
+}
+
+// reconcileScale 走 Deployment 的 /scale 子资源：按 factor 倍率或显式 replicas 扩缩容。
+// 触发条件由上游诊断给出（如流量涨、response_time 变长、5xx 增多 → pod 不够用），Controller 只按比例执行。
+func (r *HealActionReconciler) reconcileScale(ctx context.Context, ha *healv1alpha1.HealAction) error {
+	logger := logf.FromContext(ctx)
+	params := ha.Spec.Action.Params
+	replicasRaw, factorRaw := params["replicas"], params["factor"]
+	if (replicasRaw == "" && factorRaw == "") || (replicasRaw != "" && factorRaw != "") {
+		return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("scale requires exactly one of params.replicas or params.factor"))
+	}
+
+	var deploy appsv1.Deployment
+	key := client.ObjectKey{Namespace: ha.Spec.Target.Namespace, Name: ha.Spec.Target.Name}
+	if err := r.Get(ctx, key, &deploy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.fail(ctx, ha, "TargetNotFound", err)
+		}
+		return r.fail(ctx, ha, "GetTargetFailed", err)
+	}
+
+	var scale autoscalingv1.Scale
+	if err := r.SubResource("scale").Get(ctx, &deploy, &scale); err != nil {
+		return r.fail(ctx, ha, "GetScaleFailed", err)
+	}
+	current := scale.Spec.Replicas
+	if current < minReplicas {
+		current = minReplicas
+	}
+
+	target, err := computeTargetReplicas(current, replicasRaw, factorRaw)
+	if err != nil {
+		return r.fail(ctx, ha, "InvalidParams", err)
+	}
+
+	if target == current {
+		return r.skip(ctx, ha, "AlreadyApplied")
+	}
+	if ha.Spec.DryRun {
+		logger.Info("dry-run: would scale", "from", current, "to", target, "replicas", replicasRaw, "factor", factorRaw)
+		return r.skip(ctx, ha, "DryRun")
+	}
+
+	scale.Spec.Replicas = target
+	if err := r.SubResource("scale").Update(ctx, &deploy, client.WithSubResourceBody(&scale)); err != nil {
+		if apierrors.IsConflict(err) {
+			return r.fail(ctx, ha, "Conflict", err) // 冲突不重试（如 HPA 同时在改）
+		}
+		return r.fail(ctx, ha, "ScaleFailed", err)
+	}
+
+	if r.Recorder != nil {
+		r.Recorder.Eventf(ha, "Normal", "Scaled", "scaled %s from %d to %d replicas", key, current, target)
+	}
+	return r.succeed(ctx, ha, appliedRecord{previousReplicas: current, reason: "Scaled"})
+}
+
+// computeTargetReplicas 把工单参数换算成目标副本数。
+// replicas 显式指定；factor 按当前副本数换算，扩容至少 +1、缩容至少 -1 且永不低于 1，超上限直接报错不静默截断。
+func computeTargetReplicas(current int32, replicasRaw, factorRaw string) (int32, error) {
+	if replicasRaw != "" {
+		v, err := strconv.ParseInt(replicasRaw, 10, 32)
+		if err != nil || v < int64(minReplicas) || v > int64(maxReplicas) {
+			return 0, fmt.Errorf("params.replicas must be an integer in [%d, %d], got %q", minReplicas, maxReplicas, replicasRaw)
+		}
+		return int32(v), nil
+	}
+
+	f, err := strconv.ParseFloat(factorRaw, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > maxScaleFactor {
+		return 0, fmt.Errorf("params.factor must be a finite number in (0, %g], got %q", maxScaleFactor, factorRaw)
+	}
+	target := int32(math.Round(float64(current) * f))
+	if f > 1 && target < current+1 {
+		target = current + 1
+	}
+	if f < 1 && target > current-1 {
+		target = current - 1
+	}
+	if target < minReplicas {
+		target = minReplicas
+	}
+	if target > maxReplicas {
+		return 0, fmt.Errorf("scale target %d exceeds maxReplicas %d", target, maxReplicas)
+	}
+	return target, nil
+}
+
+// reconcileLabel 只改 Deployment 对象自身的 metadata.labels，不动 pod template、不触发滚动更新。
+// 标签由下游系统消费（发版门禁 / 告警路由 / 网关灰度），Controller 只负责打标与留痕。
+func (r *HealActionReconciler) reconcileLabel(ctx context.Context, ha *healv1alpha1.HealAction) error {
+	logger := logf.FromContext(ctx)
+	params := ha.Spec.Action.Params
+	labelKey, labelValue := params["key"], params["value"]
+	removeRaw := params["remove"]
+
+	if labelKey == "" {
+		return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("label requires params.key"))
+	}
+	if !strings.HasPrefix(labelKey, labelKeyPrefix) {
+		return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("params.key must start with %q, got %q", labelKeyPrefix, labelKey))
+	}
+	if errs := validation.IsQualifiedName(labelKey); len(errs) > 0 {
+		return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("invalid params.key %q: %s", labelKey, strings.Join(errs, "; ")))
+	}
+
+	var remove bool
+	switch removeRaw {
+	case "", "false":
+		if labelValue == "" {
+			return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("label requires params.value unless params.remove is true"))
+		}
+		if errs := validation.IsValidLabelValue(labelValue); len(errs) > 0 {
+			return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("invalid params.value %q: %s", labelValue, strings.Join(errs, "; ")))
+		}
+	case "true":
+		remove = true
+	default:
+		return r.fail(ctx, ha, "InvalidParams", fmt.Errorf("params.remove must be \"true\" or \"false\", got %q", removeRaw))
+	}
+
+	var deploy appsv1.Deployment
+	key := client.ObjectKey{Namespace: ha.Spec.Target.Namespace, Name: ha.Spec.Target.Name}
+	if err := r.Get(ctx, key, &deploy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.fail(ctx, ha, "TargetNotFound", err)
+		}
+		return r.fail(ctx, ha, "GetTargetFailed", err)
+	}
+
+	oldValue, existed := deploy.Labels[labelKey]
+	if remove {
+		if !existed {
+			return r.skip(ctx, ha, "AlreadyApplied")
+		}
+	} else if existed && oldValue == labelValue {
+		return r.skip(ctx, ha, "AlreadyApplied")
+	}
+
+	if ha.Spec.DryRun {
+		logger.Info("dry-run: would label", "key", labelKey, "value", labelValue, "remove", remove, "was", oldValue)
+		return r.skip(ctx, ha, "DryRun")
+	}
+
+	base := deploy.DeepCopy()
+	if remove {
+		delete(deploy.Labels, labelKey)
+	} else {
+		if deploy.Labels == nil {
+			deploy.Labels = map[string]string{}
+		}
+		deploy.Labels[labelKey] = labelValue
+	}
+	if err := r.Patch(ctx, &deploy, client.MergeFrom(base)); err != nil {
+		if apierrors.IsConflict(err) {
+			return r.fail(ctx, ha, "Conflict", err) // 冲突不重试
+		}
+		return r.fail(ctx, ha, "PatchFailed", err)
+	}
+
+	if r.Recorder != nil {
+		if remove {
+			r.Recorder.Eventf(ha, "Normal", "Labeled", "removed label %s from %s (was %s)", labelKey, key, oldValue)
+		} else {
+			r.Recorder.Eventf(ha, "Normal", "Labeled", "labeled %s %s=%s (was %s)", key, labelKey, labelValue, oldValue)
+		}
+	}
+	return r.succeed(ctx, ha, appliedRecord{previousLabel: oldValue, reason: "Labeled"})
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -187,18 +383,28 @@ func (r *HealActionReconciler) setRunning(ctx context.Context, ha *healv1alpha1.
 	return r.Status().Patch(ctx, ha, client.MergeFrom(base))
 }
 
+// appliedRecord 汇总动作成功时要写回 status 的审计字段
+type appliedRecord struct {
+	previousTag      string
+	previousReplicas int32
+	previousLabel    string
+	reason           string
+}
+
 // succeed 写入成功终态与 Condition
-func (r *HealActionReconciler) succeed(ctx context.Context, ha *healv1alpha1.HealAction, previousTag string) error {
+func (r *HealActionReconciler) succeed(ctx context.Context, ha *healv1alpha1.HealAction, rec appliedRecord) error {
 	base := ha.DeepCopy()
 	ha.Status.Phase = phaseSucceeded
 	ha.Status.Reason = "Applied"
-	ha.Status.PreviousTag = previousTag
+	ha.Status.PreviousTag = rec.previousTag
+	ha.Status.PreviousReplicas = rec.previousReplicas
+	ha.Status.PreviousLabelValue = rec.previousLabel
 	ha.Status.Attempts++
 	meta.SetStatusCondition(&ha.Status.Conditions, metav1.Condition{
 		Type:               "Applied",
 		Status:             metav1.ConditionTrue,
-		Reason:             "RolledBack",
-		Message:            "rollback applied successfully",
+		Reason:             rec.reason,
+		Message:            "action applied successfully",
 		LastTransitionTime: metav1.Now(),
 	})
 	return r.Status().Patch(ctx, ha, client.MergeFrom(base))

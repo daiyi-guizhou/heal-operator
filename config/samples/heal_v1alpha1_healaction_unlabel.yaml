@@ -1,0 +1,18 @@
+apiVersion: heal.daiyi.io/v1alpha1
+kind: HealAction
+metadata:
+  name: unlabel-lock-prd-app
+  namespace: prd
+spec:
+  # 场景：确认稳定后解除自愈锁
+  alertName: HighErrorRate
+  target:
+    kind: Deployment
+    namespace: prd
+    name: prd-app
+  action:
+    type: label
+    params:
+      key: heal.daiyi.io/heal-lock
+      remove: "true"
+  dryRun: false

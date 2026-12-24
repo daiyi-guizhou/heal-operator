@@ -1,7 +1,7 @@
 # HealAction 设计说明
 
 > 第 1 问由本人填写；第 2、3、5 问为参考答案（2026-12-24 补充，已与当前代码对齐）；**第 4 问留空**，待 20 次故障注入实验后按实测口径填写。规则：每问最多三句，写不出来就写「卡住：______」，不要写空话。
-> 2026-12-24 已补充**实测事例**（第 6 节）：`k8s_cicd` 联动端到端回滚的真实命令与输出。事例不等于 20 次故障注入数字。
+> 2026-12-24 已补充**实测事例**（第 6 节 rollback、第 7 节 scale、第 8 节 label）：`k8s_cicd` 联动端到端的真实命令与输出。事例不等于 20 次故障注入数字。
 
 ## 1. 我要消除哪一类具体的失败？
 
@@ -22,11 +22,13 @@
 | 失败场景 | 检测方式 | 处理动作 |
 |---|---|---|
 | 目标对象不存在 | `r.Get` 返回 `IsNotFound` | 记 `Failed / TargetNotFound`、发 Warning Event，不重试，人工改 CR 后重开单（已实现，单测覆盖） |
-| 权限不足（RBAC/API 拒绝） | `Patch` 返回 Forbidden / Unauthorized，归入 `PatchFailed` | 记 `Failed / PatchFailed` 与 `lastError`、发 Warning Event，不重试，按 `config/rbac/role.yaml` 补权限（已实现） |
-| 重复触发（同一告警再次进来） | ① 终态 `isTerminal` 短路；② 当前 image 已等于 `targetTag` | 终态直接 no-op，已应用记 `Skipped / AlreadyApplied`，不重复 patch（已实现，12/24 实测 attempts 仍为 1） |
+| 权限不足（RBAC/API 拒绝） | `Patch` / `/scale` Update 返回 Forbidden / Unauthorized，归入 `PatchFailed` / `ScaleFailed` | 记 `Failed` 与 `lastError`、发 Warning Event，不重试，按 `config/rbac/role.yaml` 补权限（含 `deployments/scale`；已实现） |
+| 重复触发（同一告警再次进来） | ① 终态 `isTerminal` 短路；② rollback 当前 image 已等于 `targetTag`，或 scale 目标副本数等于当前值 | 终态直接 no-op，已应用记 `Skipped / AlreadyApplied`，不重复写目标资源（已实现，12/24 实测 attempts 仍为 1） |
 | 动作超时 | 当前**未覆盖**：Reconcile 无 `context.WithTimeout` | P1 加 30s 超时并记 `Failed / Timeout`、发 Warning Event；P0 明确不做 |
 | 部分成功（多目标只成功一部分） | 当前**未覆盖**：单次只处理 1 个 Deployment 的 1 个容器 | 不存在「部分成功」，失败即整单 `Failed`；P1 若要多目标则拆多 CR 或步骤状态机 |
 | 回滚失败 / 无法回滚 | 参数与对象校验 `InvalidParams` / `ContainerNotFound` / `InvalidImage` / `Conflict`；**镜像存在性未校验** | 记 `Failed` + `lastError` + Warning Event，不重试、不做二次自动回滚，改 CR spec 后重开单（已实现，单测覆盖） |
+| 扩缩容参数越界 / 与 HPA 冲突 | `factor` ∉ (0,5]、`replicas` ∉ [1,100] 或两者同给 → `InvalidParams`；`/scale` Update 返回 `IsConflict` → `Conflict` | 记 `Failed` + `lastError` + Warning Event，不重试、不静默截断目标副本数，改 CR spec 后重开单（已实现，12/24 实测） |
+| 标签 key 越权 / 值非法 | `key` 不以 `heal.daiyi.io/` 开头、`key`/`value` 不合法、`remove` 非 true/false、或写 value 缺失 → `InvalidParams` | 记 `Failed` + `lastError` + Warning Event，不改任何标签（已实现，12/24 实测 key=`app` 被拒） |
 
 ## 4. 怎么算成功？
 
@@ -132,3 +134,132 @@ kubectl apply -f config/samples/heal_v1alpha1_healaction.yaml
 ### 6.5 配套单测证据（同期）
 
 `go build ./...` 通过；`go test ./...` 全绿：`internal/controller` 覆盖 rollback 4 个 case（目标不存在 / 参数缺失 / 幂等跳过 / 正常回滚）+ `replaceImageTag` 3 个 case。Windows 上原 kubebuilder envtest 脚手架因 `signal_windows.go` 冲突已替换为 fake client（见 `suite_test.go`）。
+
+---
+
+## 7. scale 实测事例（2026-12-24，同集群 / 同靶子）
+
+> 场景：流量变大、response_time 变长、5xx 增多 → 确诊 pod 不够用 → 扩到当前 1.5 倍；流量回落后按 0.5 倍缩容。
+> 诊断结论由开单人写进 `params.factor`，Controller 只按比例执行，不做指标采集与决策。
+
+### 7.1 命令与输出（按执行顺序）
+
+```text
+# 1. 更新 CRD（新增 status.previousReplicas）并启动 controller
+kubectl apply -f config/crd/bases/heal.daiyi.io_healactions.yaml
+→ customresourcedefinition.apiextensions.k8s.io/healactions.heal.daiyi.io configured
+go run ./cmd/main.go
+
+# 2. 扩容：当前 2 副本，factor=1.5 → 目标 3
+kubectl -n prd get deploy prd-app -o jsonpath='{.spec.replicas}'
+→ 2
+kubectl apply -f config/samples/heal_v1alpha1_healaction_scale_up.yaml
+→ healaction.heal.daiyi.io/scale-up-prd-app created
+
+kubectl -n prd get healaction scale-up-prd-app
+→ NAME               PHASE       ACTION   AGE
+  scale-up-prd-app   Succeeded   scale    4s
+
+kubectl -n prd get healaction scale-up-prd-app -o jsonpath='{.status}'
+→ {"attempts":1,"conditions":[{"reason":"Scaled","status":"True","type":"Applied"}],
+   "phase":"Succeeded","previousReplicas":2,"reason":"Applied"}
+
+kubectl -n prd get deploy prd-app -o jsonpath='{.spec.replicas}'
+→ 3
+kubectl -n prd get events → Normal  Scaled            healaction/scale-up-prd-app
+                             scaled prd/prd-app from 2 to 3 replicas
+                           Normal  ScalingReplicaSet deployment/prd-app
+                             Scaled up replica set prd-app-6799968789 from 2 to 3
+
+# 3. 缩容：当前 3 副本，factor=0.5 → 目标 2
+kubectl apply -f config/samples/heal_v1alpha1_healaction_scale_down.yaml
+→ healaction.heal.daiyi.io/scale-down-prd-app created
+
+kubectl -n prd get healaction scale-down-prd-app -o jsonpath='{.status}'
+→ {"attempts":1,"conditions":[{"reason":"Scaled","status":"True","type":"Applied"}],
+   "phase":"Succeeded","previousReplicas":3,"reason":"Applied"}
+
+kubectl -n prd get deploy prd-app -o jsonpath='{.spec.replicas}'
+→ 2
+kubectl -n prd get events → Normal  Scaled            healaction/scale-down-prd-app
+                             scaled prd/prd-app from 3 to 2 replicas
+                           Normal  ScalingReplicaSet deployment/prd-app
+                             Scaled down replica set prd-app-6799968789 from 3 to 2
+
+# 4. 终态短路
+kubectl apply -f config/samples/heal_v1alpha1_healaction_scale_up.yaml
+→ healaction.heal.daiyi.io/scale-up-prd-app unchanged
+  phase 仍 Succeeded、attempts 仍为 1、replicas 仍为 2
+
+# 5. 失败分支（factor=6 超出上限 5）
+→ {"phase":"Failed","reason":"InvalidParams","attempts":1,
+   "lastError":"params.factor must be a finite number in (0, 5], got \"6\""}
+```
+
+### 7.2 护栏与未覆盖范围
+
+- 已实现护栏：扩容至少 +1、缩容至少 -1 且永不低于 1 副本；`factor` ∈ (0, 5]、`replicas` ∈ [1, 100]；越界直接 `Failed / InvalidParams`，不静默截断。
+- 走 `/scale` 子资源（RBAC `apps/deployments/scale`），与 HPA 并发修改时 `IsConflict` → `Failed / Conflict`，不重试。
+- 未覆盖：不检测目标 Deployment 是否被 HPA 接管（与 HPA 同时扩缩容会互相覆盖）；不做指标采集与「是否该扩」的决策；不做多目标编排。
+- 配套单测：`TestHealActionReconcileScale` 10 个 case（目标不存在 / 参数缺失 / 互斥参数 / 倍率越界 / 扩容 1.5 倍 / 缩容 0.5 倍 / 显式 replicas / 幂等跳过 / 不低于 1 / dry-run）+ `TestComputeTargetReplicas` 12 个 case，`go test ./...` 全绿。
+
+---
+
+## 8. label 实测事例（2026-12-24，同集群 / 同靶子）
+
+> 场景：自愈中加锁，防止 `k8s_cicd` 发布流水线在自愈期间继续发版覆盖。
+> 语义：只改 Deployment 对象自身的 `metadata.labels`，**不动 `spec.template`、不触发滚动更新、不影响 Service 流量**；key 只允许 `heal.daiyi.io/` 前缀。
+
+### 8.1 命令与输出（按执行顺序）
+
+```text
+# 1. 打标（配置见 config/samples/heal_v1alpha1_healaction_label.yaml）
+kubectl -n prd get deploy prd-app -o jsonpath='{.metadata.labels}'
+→ {"app":"prd-app"}
+kubectl apply -f config/samples/heal_v1alpha1_healaction_label.yaml
+→ healaction.heal.daiyi.io/label-lock-prd-app created
+
+kubectl -n prd get healaction label-lock-prd-app -o jsonpath='{.status}'
+→ {"attempts":1,"conditions":[{"reason":"Labeled","status":"True","type":"Applied"}],
+   "phase":"Succeeded","reason":"Applied"}
+
+kubectl -n prd get deploy prd-app -o jsonpath='{.metadata.labels}'
+→ {"app":"prd-app","heal.daiyi.io/heal-lock":"true"}
+kubectl -n prd get deploy prd-app -o jsonpath='{.spec.template.metadata.labels}'
+→ {"app":"prd-app"}            # pod template 未被改动
+kubectl -n prd get events → Normal  Labeled  healaction/label-lock-prd-app
+                             labeled prd/prd-app heal.daiyi.io/heal-lock=true (was )
+
+# 2. 解锁 remove=true（配置见 heal_v1alpha1_healaction_unlabel.yaml）
+kubectl apply -f config/samples/heal_v1alpha1_healaction_unlabel.yaml
+→ healaction.heal.daiyi.io/unlabel-lock-prd-app created
+
+kubectl -n prd get healaction unlabel-lock-prd-app -o jsonpath='{.status}'
+→ {"attempts":1,"conditions":[{"reason":"Labeled","status":"True","type":"Applied"}],
+   "phase":"Succeeded","previousLabelValue":"true","reason":"Applied"}
+
+kubectl -n prd get deploy prd-app -o jsonpath='{.metadata.labels}'
+→ {"app":"prd-app"}
+kubectl -n prd get events → Normal  Labeled  healaction/unlabel-lock-prd-app
+                             removed label heal.daiyi.io/heal-lock from prd/prd-app (was true)
+
+# 3. 护栏：key 不在允许前缀内（key=app）
+→ {"phase":"Failed","reason":"InvalidParams","attempts":1,
+   "lastError":"params.key must start with \"heal.daiyi.io/\", got \"app\""}
+  Deployment 的 app 标签仍为 prd-app，未被改动
+```
+
+### 8.2 四个真实场景与边界
+
+1. **自愈中加锁，防止发版覆盖（最贴合 `k8s_cicd`）**：`rollback` 回滚后打 `heal.daiyi.io/heal-lock: "true"`；将来 `k8s_cicd` 发布流水线在 apply 前检查该标签为 `true` 就拒绝发版，避免自愈期间被新版本覆盖；确认稳定后用另一张 `remove: "true"` 的 CR 或人工清除。
+2. **故障标记 / 告警降噪**：打 `heal.daiyi.io/incident: "true"`，Alertmanager 路由 / Prometheus 告警规则按标签把重复告警降级或静默，值班看板也能看出服务正在自愈中——补上第 2 问「Alertmanager 静默只是人手动关通知」的缺口。
+3. **灰度 / 金丝雀标记**：打 `heal.daiyi.io/canary: "true"`，由 Nginx / OpenResty / Ingress 控制器读取标签调整路由权重或灰度分流。
+4. **摘流隔离（P0 不做）**：真正摘流需要 Service selector 与 Pod 模板标签预留 `traffic: enabled` 之类的 key，故障时改 Pod 模板标签让 Service 不再选中这些 Pod——会触发滚动更新，风险与 `rollback` 同量级，且要同时改 Service 与应用编排模板，超出 P0「只收窄到 Deployment、不碰 Service」的边界。
+
+### 8.3 护栏与未覆盖范围
+
+- 已实现护栏：`key` 必须以 `heal.daiyi.io/` 开头并通过 `IsQualifiedName` 校验；`value` 通过 `IsValidLabelValue` 校验；`remove` 只能是 `true` / `false`；越界或缺失直接 `Failed / InvalidParams`，不修改任何标签。
+- 幂等：当前值已等于目标值，或 `remove=true` 但标签本就不存在 → `Skipped / AlreadyApplied`；`dryRun` 沿用。
+- 未覆盖：不写 `spec.template.metadata.labels`（不会触发滚动更新，也不会摘流）；不消费标签（发版门禁 / 告警路由 / 网关灰度由下游系统实现）；不做按前缀批量清理。
+- 配套单测：`TestHealActionReconcileLabel` 11 个 case（目标不存在 / 缺 key / key 越权前缀 / value 非法 / remove 非法 / 正常打标无旧值 / 覆盖旧值 / 幂等跳过 / dry-run / remove 已有 / remove 不存在），并断言 pod template image 未被改动，`go test ./...` 全绿。
+- 顺带修复：`Reconcile` 的 `Running→Interrupted` 转换在缓存滞后时会与已进入终态的服务端状态冲突（首次 label 实测日志出现一次），已改为冲突时直接返回、交给后续 watch 事件重新判定，不再打错误日志。
