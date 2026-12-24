@@ -1,0 +1,226 @@
+# heal-operator
+
+用 Go + kubebuilder 写的 K8s 自定义 Operator：通过 `HealAction` CRD 声明自愈工单，Controller 照单执行修复动作并记录状态。
+
+## 项目说明
+
+给 K8s 加一层「声明式自愈工单」——告警或人工创建一张 `HealAction` CR（声明对哪个资源做什么动作），Controller 通过 list-watch 发现后执行动作，并把 `Pending → Running → Succeeded` 的状态写回 CR 供审计。
+
+- **CRD**：`HealAction`（`heal.daiyi.io/v1alpha1`），定义 `spec`（期望）与 `status`（结果）
+- **作用对象**：刻意收窄到 Deployment；PV/PVC 等数据面资源明确不碰
+- **动作**：`rollback` / `label` / `scale`（P0 第一个动作实现 `rollback`：工单显式写 `targetTag`，改 Deployment 容器镜像触发滚动更新，回滚发版后的坏代码）
+- **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一
+- **当前状态**：P0 开发中（CRD 字段与 Reconcile 逻辑尚未填充）
+
+> 设计取舍、对标项目、伪代码与面试口径见 `D:\project\learning_tracker\00_主线_换工作\P0_实现设计_对标与认知澄清.md`；CRD 从零怎么写见同目录 `CRD编写教学_从浅到深.md`；本机开发步骤见 `P0_第一周操作卡.md`。
+
+## 快速开始
+
+### 环境要求
+
+- Go 1.24.6+（本机实测 1.26.4）
+- Docker 17.03+
+- kubectl 1.11.3+
+- 一个可用的 Kubernetes 集群（本机通过 `k8s-api-proxy` 容器转发）
+
+### Windows 本地开发（当前实测可用）
+
+> 本机没有 `make`，以下为实测命令，详细步骤见 `D:\project\learning_tracker\00_主线_换工作\P0_第一周操作卡.md`。
+
+**1. 设置 kubeconfig（每个新终端都要设）：**
+
+```bash
+export KUBECONFIG=/d/project/heal-operator/hack/kubeconfig-local.kubeconfig
+kubectl get nodes
+```
+
+**2. 改完 `api/v1alpha1/healaction_types.go` 后重新生成 CRD 与深拷贝代码：**
+
+```bash
+cd /d/project/heal-operator
+"$HOME/go/bin/controller-gen" "object:headerFile=hack/boilerplate.go.txt,year=2026" "paths=./api/v1alpha1"
+"$HOME/go/bin/controller-gen" "rbac:roleName=manager-role" crd webhook "paths=./api/v1alpha1" "output:crd:artifacts:config=config/crd/bases"
+go build ./...
+go test ./... 2>&1 | tail -20
+```
+
+> Windows 坑：不能写 `paths=./...`（会报 `no Go files`），必须用精确包路径 `paths=./api/v1alpha1`。
+
+**3. 安装 CRD 并创建一张工单：**
+
+```bash
+kubectl apply -f config/crd/bases/heal.daiyi.io_healactions.yaml
+kubectl get crd healactions.heal.daiyi.io
+kubectl apply -f config/samples/heal_v1alpha1_healaction.yaml   # 先按你的 spec 填写
+kubectl get healaction <名字> -o yaml                           # 查看 status
+```
+
+**4. 直接运行 controller（另一个终端，同样设 KUBECONFIG）：**
+
+```bash
+go run ./cmd/main.go
+```
+
+### 部署到集群（标准 make 方式，需 make 环境）
+
+**构建并推送镜像到 `IMG` 指定的仓库：**
+
+```sh
+make docker-build docker-push IMG=<some-registry>/heal-operator:tag
+```
+
+> 注意：镜像必须推到可访问的仓库，且运行环境有拉取权限。
+
+**安装 CRD：**
+
+```sh
+make install
+```
+
+**部署 Manager：**
+
+```sh
+make deploy IMG=<some-registry>/heal-operator:tag
+```
+
+> 若遇到 RBAC 报错，需要拥有 cluster-admin 权限或以管理员身份登录。
+
+**创建实例（应用示例）：**
+
+```sh
+kubectl apply -k config/samples/
+```
+
+> 注意：示例文件需先填好有效字段。
+
+### 卸载
+
+**删除 CR 实例：**
+
+```sh
+kubectl delete -k config/samples/
+```
+
+**删除 CRD：**
+
+```sh
+make uninstall
+```
+
+**卸载 controller：**
+
+```sh
+make undeploy
+```
+
+## 文件地图（哪些要动，哪些不用管）
+
+整个仓库约 60 个文件，绝大多数是 kubebuilder 自动生成的脚手架。**P0 阶段真正要动手的只有 5 个**，其余不用动、也不用懂。
+
+### 一、要亲手写的（5 个，核心）
+
+| 文件 | 作用 |
+|---|---|
+| `api/v1alpha1/healaction_types.go` | 定义 CRD 的 Spec / Status 字段 |
+| `internal/controller/healaction_controller.go` | 写 Reconcile 业务逻辑（干活的地方） |
+| `internal/controller/healaction_controller_test.go` | 写 fake-client 单测（≥3 个 case） |
+| `config/samples/heal_v1alpha1_healaction.yaml` | 填一张真实工单，用于 `kubectl apply` 测试 |
+| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式） |
+
+### 二、自动生成、绝对不要手改（2 个）
+
+| 文件 | 由谁生成 |
+|---|---|
+| `config/crd/bases/heal.daiyi.io_healactions.yaml` | `controller-gen` 从 `healaction_types.go` 生成 |
+| `api/v1alpha1/zz_generated.deepcopy.go` | `controller-gen` 生成的深拷贝方法 |
+
+改完 `*_types.go` 必须重新生成；手改会被下次生成覆盖。
+
+### 三、程序入口（了解即可，P0 不用改）
+
+- `cmd/main.go`：启动入口，注册 scheme、启动 manager、运行 controller
+- `api/v1alpha1/groupversion_info.go`：声明 API 组版本 `heal.daiyi.io/v1alpha1`
+
+### 四、`config/` 部署清单（基本不用动）
+
+| 子目录 | 作用 | 要不要动 |
+|---|---|---|
+| `config/crd/` | CRD 清单与 kustomize 配置 | 只动 `bases/` 里的生成物 |
+| `config/rbac/` | 权限：`role.yaml` 由 `controller.go` 的 `+kubebuilder:rbac` 注释生成；另有 admin/editor/viewer 角色、leader election、metrics 权限 | 改权限要改 Go 注释再生成，不手改 YAML |
+| `config/manager/manager.yaml` | controller 跑成 Pod 的部署定义 | 不用动 |
+| `config/default/` | 总装配 | 不用动 |
+| `config/prometheus/`、`config/network-policy/`、`config/default/metrics_service.yaml` | 监控指标、网络策略 | P0 完全不用 |
+| `config/samples/kustomization.yaml` | sample 索引 | 不用动 |
+
+### 五、测试脚手架
+
+- `internal/controller/suite_test.go`：envtest 测试环境初始化（Windows 上 `go test` 会因依赖冲突编译失败，见操作卡）
+- `test/e2e/`、`test/utils/`：kubebuilder 生成的 e2e 测试骨架，P0 不用
+
+### 六、构建 / 工具 / CI 配置（完全不用管）
+
+`Makefile`（Windows 无 `make`，用操作卡里的 `controller-gen` 命令代替）、`Dockerfile`、`.dockerignore`、`PROJECT`、`go.mod` / `go.sum`、`.golangci.yml`、`.custom-gcl.yml`、`.github/workflows/`、`.devcontainer/`、`AGENTS.md`、`.gitignore`；`README.md` 即本文档。
+
+### 七、`hack/` 本地环境（重要）
+
+- `hack/kubeconfig-local.kubeconfig`：连本机 `k8s-api-proxy` 集群的 kubeconfig，操作前 `export KUBECONFIG=...`
+- `hack/boilerplate.go.txt`：生成代码时附加的版权头
+
+> 一句话：`types.go`（定字段）→ 生成 → `controller.go`（写逻辑）+ `test.go`（单测）+ `design.md`（写设计）+ `sample.yaml`（填工单测试）；其余 55 个都是脚手架、生成物或部署配置。
+
+## 发布方式
+
+以下为 kubebuilder 提供的两种标准发布方式（当前 P0 阶段暂不用）。
+
+### 方式一：打包为单个 YAML 安装文件
+
+1. 构建安装文件：
+
+```sh
+make build-installer IMG=<some-registry>/heal-operator:tag
+```
+
+该命令会在 `dist` 目录生成 `install.yaml`，包含用 Kustomize 构建的全部资源，无需额外依赖即可安装。
+
+2. 使用安装文件：
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/<org>/heal-operator/<tag or branch>/dist/install.yaml
+```
+
+### 方式二：生成 Helm Chart
+
+1. 使用 helm 插件生成 chart：
+
+```sh
+kubebuilder edit --plugins=helm/v2-alpha
+```
+
+2. 生成的 chart 位于 `dist/chart` 目录。
+
+> 注意：项目变更后需重新执行上述命令同步 Helm Chart；若新增了 webhook，需加 `--force` 参数，并手工恢复此前对 `dist/chart/values.yaml` 或 `dist/chart/manager/manager.yaml` 的自定义修改。
+
+## 贡献说明
+
+当前为个人 P0 项目，暂不开放外部贡献。开发命令可用 `make help` 查看（Windows 无 `make` 时参见「快速开始」中的实测命令）。
+
+更多 kubebuilder 用法见 [Kubebuilder 官方文档](https://book.kubebuilder.io/introduction.html)。
+
+## 许可证
+
+本项目采用 Apache License 2.0（以下为许可证英文原文）：
+
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+

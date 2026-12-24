@@ -1,0 +1,9 @@
+apiVersion: heal.daiyi.io/v1alpha1
+kind: HealAction
+metadata:
+  labels:
+    app.kubernetes.io/name: heal-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: healaction-sample
+spec:
+  # TODO(user): Add fields here

@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- heal_v1alpha1_healaction.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples
