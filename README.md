@@ -13,7 +13,7 @@
   - `scale`（已实现）：工单写 `factor`（如 `"1.5"` 扩容、`"0.5"` 缩容）或显式 `replicas`，通过 Deployment 的 `/scale` 子资源扩缩容；扩容至少 +1、缩容至少保留 1 副本、上限 100
   - `label`（已实现）：只改 Deployment 对象自身的 `metadata.labels`（如自愈加锁 `heal.daiyi.io/heal-lock=true`），不动 pod template、不触发滚动更新；`params.remove: "true"` 可清除标签；key 只允许 `heal.daiyi.io/` 前缀
 - **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一（诊断结论由开单人写入参数）
-- **当前状态**：`rollback` / `scale` / `label` 均已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`previousTag=latest`；`scale` 扩容 `2→3`、缩容 `3→2`，`previousReplicas` 留痕；`label` 打标/解锁 `heal.daiyi.io/heal-lock`，`previousLabelValue` 留痕，pod template 未变）
+- **当前状态**：`rollback` / `scale` / `label` 均已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`previousTag=latest`；`scale` 扩容 `2→3`、缩容 `3→2`，`previousReplicas` 留痕；`label` 打标/解锁 `heal.daiyi.io/heal-lock`，`previousLabelValue` 留痕，pod template 未变）；2026-12-25 完成 20 次故障注入实验：**20/20 成功、平均执行 694 ms、平均 rollout 3495 ms、误动作 0、负向护栏 6/6 拦截**（见 [`docs/e2e-20.md`](docs/e2e-20.md)）
 
 > 设计取舍、失败模式与实测细节见 [`docs/design.md`](docs/design.md)；CRD 字段与动作参数见 `api/v1alpha1/healaction_types.go`。
 
@@ -75,12 +75,31 @@ $ kubectl -n prd get healaction scale-invalid-factor -o jsonpath='{.status}'
  "lastError":"params.factor must be a finite number in (0, 5], got \"6\""}
 ```
 
+## 故障注入实验（20 次 + 6 次护栏）
+
+脚本：`hack/e2e-20-inject.sh`（自动复位基线 → 注入故障 → apply 工单 → 轮询 status → 计时 → 校验误动作 → 输出 Markdown）。原始记录：[`docs/e2e-20.md`](docs/e2e-20.md)。
+
+| 指标 | 实测（2026-12-25，run `20261225-141040`） | 阈值（实验前设定） |
+|---|---|---|
+| 正向成功率（rollback 10 + scale-up 4 + scale-down 3 + label 3） | 20/20（100%） | ≥ 95% |
+| 平均 apply→status=Succeeded | 694 ms | ≤ 5000 ms |
+| 平均 rollout 完成（17 条样本） | 3495 ms | ≤ 30000 ms |
+| 误动作数 | 0 | 0 |
+| 负向护栏（目标不存在 / 缺参 / factor 越界 / label 越权 / 重复 apply / dryRun） | 6/6 拦截正确 | 全部拦截 |
+
+```bash
+# 终端 1：启动 controller
+go run ./cmd/main.go
+# 终端 2：跑实验（可重复执行，会先清理上一次 exp=e2e20 的实验 CR）
+bash hack/e2e-20-inject.sh
+```
+
 ## 局限（P0 刻意不做）
 
 - 只作用于 Deployment；不碰 StatefulSet / DaemonSet / Service / Ingress / PV / PVC。
 - 只实现 `rollback` / `scale` / `label`；未接 Alertmanager webhook，工单目前人工 apply（L2 计划在 P1）。
 - 不做 AI 诊断，LLM 不在执行路径；`targetTag` / `factor` / `key` 等参数由开单人显式写入。
-- 不接生产集群；20 次故障注入与成功率 / 平均恢复耗时 / 误动作数统计尚未完成（`docs/design.md` 第 4 问留空）。
+- 不接生产集群；20 次实验为小样本工程验收（不是统计显著性检验），故障注入用坏镜像 tag / 人为压副本 / 删改标签模拟，未接真实 Prometheus 告警；耗时口径不含告警检测与开单时间。
 - `scale` 不识别 HPA（并发修改返回 `Conflict` 不重试）；无超时控制、多目标编排、TTL 自动清理。
 - `label` 只改 Deployment 对象 `metadata.labels`，不触发滚动更新、不摘流；下游消费（发版门禁 / 告警路由 / 网关灰度）未实现。
 - 无 finalizer / ownerReference / TTL；历史 CR 需手动清理（保留作审计）。
@@ -253,6 +272,7 @@ make undeploy
 ### 七、`hack/` 本地环境（重要）
 
 - `hack/kubeconfig-local.kubeconfig`：连本机 `k8s-api-proxy` 集群的 kubeconfig，操作前 `export KUBECONFIG=...`
+- `hack/e2e-20-inject.sh`：20 次故障注入实验脚本，输出 `docs/e2e-20.md`
 - `hack/boilerplate.go.txt`：生成代码时附加的版权头
 
 > 一句话：`types.go`（定字段）→ 生成 → `controller.go`（写逻辑）+ `test.go`（单测）+ `design.md`（写设计）+ `sample.yaml`（填工单测试）；其余 55 个都是脚手架、生成物或部署配置。
