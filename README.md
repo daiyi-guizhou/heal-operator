@@ -15,16 +15,84 @@
 - **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一（诊断结论由开单人写入参数）
 - **当前状态**：`rollback` / `scale` / `label` 均已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`previousTag=latest`；`scale` 扩容 `2→3`、缩容 `3→2`，`previousReplicas` 留痕；`label` 打标/解锁 `heal.daiyi.io/heal-lock`，`previousLabelValue` 留痕，pod template 未变）
 
-> 设计取舍、对标项目、伪代码与面试口径见 `D:\project\learning_tracker\00_主线_换工作\P0_实现设计_对标与认知澄清.md`；CRD 从零怎么写见同目录 `CRD编写教学_从浅到深.md`；本机开发步骤见 `P0_第一周操作卡.md`；与 `k8s_cicd` 的联动契约与端到端验证见同目录 `P0_与k8s_cicd联动.md`。
+> 设计取舍、失败模式与实测细节见 [`docs/design.md`](docs/design.md)；CRD 字段与动作参数见 `api/v1alpha1/healaction_types.go`。
+
+## 架构
+
+```mermaid
+flowchart LR
+    U[开单人<br/>Alertmanager / 人工 / k8s_cicd] -->|apply 工单| CR[HealAction CR<br/>spec: target + action]
+    CR --> C[heal-operator Controller<br/>Reconcile list-watch]
+    C -->|rollback| D1[Deployment<br/>patch 容器镜像]
+    C -->|scale| D2[Deployment /scale 子资源<br/>factor 倍数或 replicas]
+    C -->|label| D3[Deployment metadata.labels<br/>仅 heal.daiyi.io/ 前缀]
+    C -->|写回| S[status.phase / previous* / conditions<br/>+ Event 留痕]
+```
+
+状态机：`空 → Running → Succeeded / Failed / Skipped / Interrupted`，终态短路不重做；`Running → Interrupted` 用于进程崩溃后拒绝自动续跑。
+
+## 运行日志（2026-12-24 实测）
+
+> 环境：Docker Desktop K8s v1.36.1；靶子 `prd/prd-app`（初始 2 副本、`nginx:latest`）。以下均为真实命令输出，完整记录见 [`docs/design.md`](docs/design.md) §6–§8。
+
+```text
+# rollback：nginx:latest → nginx:1.27
+$ kubectl -n prd get healaction rollback-prd-app-nginx
+NAME                     PHASE       ACTION     AGE
+rollback-prd-app-nginx   Succeeded   rollback   16s
+$ kubectl -n prd get healaction rollback-prd-app-nginx -o jsonpath='{.status}'
+{"attempts":1,"conditions":[{"reason":"RolledBack","status":"True","type":"Applied"}],
+ "phase":"Succeeded","previousTag":"latest","reason":"Applied"}
+$ kubectl -n prd get deploy prd-app -o jsonpath='{.spec.template.spec.containers[0].image}'
+nginx:1.27
+
+# scale：2 → 3（factor=1.5），再 3 → 2（factor=0.5）
+$ kubectl -n prd get healaction scale-up-prd-app -o jsonpath='{.status}'
+{"attempts":1,"conditions":[{"reason":"Scaled","status":"True","type":"Applied"}],
+ "phase":"Succeeded","previousReplicas":2,"reason":"Applied"}
+$ kubectl -n prd get deploy prd-app -o jsonpath='{.spec.replicas}'
+3
+$ kubectl -n prd get events | grep -E "Scaled|ScalingReplicaSet"
+Normal  Scaled            healaction/scale-up-prd-app   scaled prd/prd-app from 2 to 3 replicas
+Normal  ScalingReplicaSet deployment/prd-app            Scaled up replica set prd-app-6799968789 from 2 to 3
+
+# label：只改 metadata.labels，pod template 不变
+$ kubectl -n prd get healaction label-lock-prd-app -o jsonpath='{.status}'
+{"attempts":1,"conditions":[{"reason":"Labeled","status":"True","type":"Applied"}],
+ "phase":"Succeeded","reason":"Applied"}
+$ kubectl -n prd get deploy prd-app -o jsonpath='{.metadata.labels}'
+{"app":"prd-app","heal.daiyi.io/heal-lock":"true"}
+$ kubectl -n prd get deploy prd-app -o jsonpath='{.spec.template.metadata.labels}'
+{"app":"prd-app"}
+
+# 终态短路：重复 apply 同一工单 → unchanged，attempts 仍为 1
+$ kubectl apply -f config/samples/heal_v1alpha1_healaction_scale_up.yaml
+healaction.heal.daiyi.io/scale-up-prd-app unchanged
+
+# 失败分支：factor=6 超出上限 5 → Failed / InvalidParams
+$ kubectl -n prd get healaction scale-invalid-factor -o jsonpath='{.status}'
+{"attempts":1,"phase":"Failed","reason":"InvalidParams",
+ "lastError":"params.factor must be a finite number in (0, 5], got \"6\""}
+```
+
+## 局限（P0 刻意不做）
+
+- 只作用于 Deployment；不碰 StatefulSet / DaemonSet / Service / Ingress / PV / PVC。
+- 只实现 `rollback` / `scale` / `label`；未接 Alertmanager webhook，工单目前人工 apply（L2 计划在 P1）。
+- 不做 AI 诊断，LLM 不在执行路径；`targetTag` / `factor` / `key` 等参数由开单人显式写入。
+- 不接生产集群；20 次故障注入与成功率 / 平均恢复耗时 / 误动作数统计尚未完成（`docs/design.md` 第 4 问留空）。
+- `scale` 不识别 HPA（并发修改返回 `Conflict` 不重试）；无超时控制、多目标编排、TTL 自动清理。
+- `label` 只改 Deployment 对象 `metadata.labels`，不触发滚动更新、不摘流；下游消费（发版门禁 / 告警路由 / 网关灰度）未实现。
+- 无 finalizer / ownerReference / TTL；历史 CR 需手动清理（保留作审计）。
 
 ## 与 k8s_cicd 的联动
 
-`k8s_cicd`（`D:\project\k8s_cicd\k8s_cicd`）是发版与监控控制台，`heal-operator` 是它的下游自愈执行器，两者通过 `HealAction` CR 对接：
+`k8s_cicd` 是配套的发版与监控控制台，`heal-operator` 是它的下游自愈执行器，两者通过 `HealAction` CR 对接：
 
 - `k8s_cicd` 的 `AppProject.app_name` / `namespace` → `spec.target.name` / `.namespace`；`DeployHistory` 上一个成功 `tag` → `spec.action.params.targetTag`（**显式写 tag**，不由本 Controller 查历史）；`alerts.yml` 的告警名 → `spec.alertName`。
 - 示例工单 `config/samples/heal_v1alpha1_healaction.yaml`（回滚）、`heal_v1alpha1_healaction_scale_up.yaml`（1.5 倍扩容）、`heal_v1alpha1_healaction_scale_down.yaml`（0.5 倍缩容）、`heal_v1alpha1_healaction_label.yaml`（自愈加锁）、`heal_v1alpha1_healaction_unlabel.yaml`（解锁）均指向 `k8s_cicd` 的演示 Deployment `prd/prd-app`（容器 `nginx`），用于 P0 端到端验证。
 - `label` 的联动点：`heal.daiyi.io/heal-lock=true` 作为发版门禁标记，将来 `k8s_cicd` 的发布流水线在 apply 前检查它，避免自愈期间被新版本覆盖。
-- 按 P0 红线，当前**只做契约层联动**，不改 `k8s_cicd` 的 Alertmanager / 后端代码；L2 告警 webhook、L3 控制台入口留到 P1/P2。详见 `P0_与k8s_cicd联动.md`。
+- 按 P0 红线，当前**只做契约层联动**，不改 `k8s_cicd` 的 Alertmanager / 后端代码；L2 告警 webhook、L3 控制台入口留到 P1/P2。
 
 ## 快速开始
 
@@ -37,19 +105,18 @@
 
 ### Windows 本地开发（当前实测可用）
 
-> 本机没有 `make`，以下为实测命令，详细步骤见 `D:\project\learning_tracker\00_主线_换工作\P0_第一周操作卡.md`。
+> 本机没有 `make`，以下为实测命令（在仓库根目录执行）。
 
 **1. 设置 kubeconfig（每个新终端都要设）：**
 
 ```bash
-export KUBECONFIG=/d/project/heal-operator/hack/kubeconfig-local.kubeconfig
+export KUBECONFIG=$PWD/hack/kubeconfig-local.kubeconfig
 kubectl get nodes
 ```
 
 **2. 改完 `api/v1alpha1/healaction_types.go` 后重新生成 CRD、深拷贝代码与 RBAC：**
 
 ```bash
-cd /d/project/heal-operator
 # 深拷贝代码（marker 在 api/v1alpha1）
 "$HOME/go/bin/controller-gen" "object:headerFile=hack/boilerplate.go.txt,year=2026" "paths=./api/v1alpha1"
 # CRD YAML（类型定义在 api/v1alpha1）
