@@ -1,7 +1,7 @@
 # HealAction 设计说明
 
 > 第 1 问由本人填写；第 2、3、5 问为参考答案（2026-12-24 补充，已与当前代码对齐）；**第 4 问留空**，待 20 次故障注入实验后按实测口径填写。规则：每问最多三句，写不出来就写「卡住：______」，不要写空话。
-> 2026-12-24 已补充**实测事例**（第 6 节 rollback、第 7 节 scale、第 8 节 label）：`k8s_cicd` 联动端到端的真实命令与输出；2026-12-25 已补充**20 次故障注入实验**（第 9 节，原始记录见 `docs/e2e-20.md`）。
+> 2026-12-24 已补充**实测事例**（第 6 节 rollback、第 7 节 scale、第 8 节 label）：`k8s_cicd` 联动端到端的真实命令与输出；2026-12-25 已补充**20 次故障注入实验**（第 9 节，原始记录见 `docs/e2e-20.md`）；2026-12-26 已补充 **L2 Alertmanager webhook 端到端演练**（第 10 节，原始记录见 `docs/e2e-webhook.md`）。
 
 ## 1. 我要消除哪一类具体的失败？
 
@@ -11,7 +11,7 @@
 
 ## 2. 为什么现有方案不够？
 
-- Alertmanager 静默为什么不够：`k8s_cicd` 的 Alertmanager 当前 `receiver: "null"`，静默只是「不再通知」，故障本身还在持续，恢复动作仍要人来做。
+- Alertmanager 静默为什么不够：静默只是「不再通知」，故障本身还在持续，恢复动作仍要人来做；2026-12-26 已接 L2 webhook 把白名单 firing 告警自动写成 `HealAction` CR，由 Controller 执行（见 §10），但告警分析与参数决策仍由开单人显式给出。
 - 现有运维脚本为什么不够：`backend/apps/deploy/views.py` 的 `deploy_rollback` 是一次性同步命令，没有状态机、没有 `status` 回执、也不记录失败模式，出了异常只能翻日志。
 - 人工值班为什么不够：依赖人盯告警与手工执行，响应是分钟级且操作不产生结构化审计记录，无法统计成功率与恢复耗时。
 
@@ -129,7 +129,7 @@ kubectl apply -f config/samples/heal_v1alpha1_healaction.yaml
 ### 6.4 这次事例**不能**替代什么
 
 - 不是 20 次故障注入：只有 1 次成功路径 + 1 次终态短路，没有成功率 / 平均恢复耗时 / 误动作数（第 4 问的数字仍要另做实验）。
-- 不是告警驱动：工单是人工 apply 的，Alertmanager 的 `receiver: "null"` 还没改（P0 红线，排在 12/22–1/08）。
+- 不是告警驱动：本次 12/24 事例的工单是人工 apply 的；Alertmanager 白名单 webhook 于 12/26 才接入并另做演练（见 §10），不改变本事例的性质。
 - 没有做「发版后报错」的真实故障：目标是 `nginx:latest`，`targetTag: "1.27"` 是一次镜像 tag 变更验证，不是回退某个真实坏版本。
 
 ### 6.5 配套单测证据（同期）
@@ -294,6 +294,34 @@ kubectl -n prd get events → Normal  Labeled  healaction/unlabel-lock-prd-app
 ### 9.3 局限
 
 - 20 次是小样本工程验收，不是统计显著性检验；用于覆盖主要路径、暴露偶发问题。
-- 故障注入用「不存在的镜像 tag / 人为压副本 / 删改标签」模拟，未接真实 Prometheus 告警与 Alertmanager webhook。
+- 故障注入用「不存在的镜像 tag / 人为压副本 / 删改标签」模拟，本次实验未接真实 Prometheus 告警与 Alertmanager webhook（12/26 的 L2 演练见 §10，属另一条链路）。
 - 耗时口径不含告警检测与开单时间；scale 扩容的 rollout 耗时受本地镜像与调度影响。
-- 重复触发只验证了「同一 CR 重复 apply 终态短路」；新开同参数 scale 工单会按当前值再乘一次倍率，属于上游需按告警去重的已知局限。
+- 重复触发只验证了「同一 CR 重复 apply 终态短路」；新开同参数 scale 工单会按当前值再乘一次倍率，属于上游需按告警去重的已知局限（L2 webhook 用确定性 CR 名 + `AlreadyExists` 解决，见 §10）。
+
+---
+
+## 10. L2 Alertmanager webhook 端到端演练（2026-12-26）
+
+设计者与实现口径见 `learning_tracker/00_主线_换工作/P0_与k8s_cicd联动.md` §11–§13；代码在 `cmd/webhook`、`internal/webhook`、`config/alert-webhook`，原始记录在 `docs/e2e-webhook.md`。
+
+### 10.1 契约与边界
+
+- 白名单只有 2 条：`HighErrorRate/warning → rollback nginx→1.27`、`SlowAPIResponses/warning → scale factor=1.5`；参数写死在映射表，不从 alert label 推断。
+- 去重：CR 名 `alert-<小写告警名>-<fingerprint 前 8 位>`，`AlreadyExists` 返回 200 跳过；返回码 200（含忽略/重复）/ 400（坏 JSON）/ 500（创建失败让 AM 重试）。
+- 适用范围：时间＝同步建 CR 即返回、不等待执行，去重不依赖时间窗口；空间＝只写 `prd` ns 的 `HealAction`；事务＝逐条 `Create`、无跨条事务，建单成功 ≠ 执行成功。
+
+### 10.2 实测结果（run `20261226-173618`，5/5 PASS）
+
+| 场景 | 证据 | 判定 |
+|---|---|---|
+| firing 白名单 `HighErrorRate` | `alert-higherrorrate-7da3dbb9` `Succeeded`，`image=nginx:1.27`，`previousTag=1.26` | PASS |
+| 重复 fingerprint | `{"created":0,"skipped":1,"ignored":0}`，CR 数不变、image 不变 | PASS |
+| resolved | AM 注入 resolved + 直投 webhook 均返回 `ignored:1`，CR 不增 | PASS |
+| 非白名单 `HighNodeCPU` | AM 兜底 `null` + 直投 `ignored:1`，CR 不增 | PASS |
+| firing 白名单 `SlowAPIResponses` | `alert-slowapiresponses-83dafb12` `Succeeded`，`replicas=3`，`previousReplicas=2` | PASS |
+
+### 10.3 这次演练仍不能替代什么
+
+- 告警由 `AM /api/v2/alerts` 合成注入，不是真实业务 5xx 流量触发；真实 Prometheus 规则→告警的端到端链路未演练。
+- 只覆盖 2 条白名单告警；AI 诊断、多目标编排、动态参数开单不做。
+- `repeat_interval: 1h` 决定演练窗口内 AM 不会重发同一 firing，S2 通过直投 webhook Service 验证去重（生产重发走同一 handler 路径）。

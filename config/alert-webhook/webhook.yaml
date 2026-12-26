@@ -1,0 +1,101 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: heal-webhook
+  namespace: prd
+  labels:
+    app: heal-webhook
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: heal-webhook
+  namespace: prd
+  labels:
+    app: heal-webhook
+rules:
+  - apiGroups: ["heal.daiyi.io"]
+    resources: ["healactions"]
+    verbs: ["create", "get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: heal-webhook
+  namespace: prd
+  labels:
+    app: heal-webhook
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: heal-webhook
+subjects:
+  - kind: ServiceAccount
+    name: heal-webhook
+    namespace: prd
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: heal-webhook
+  namespace: prd
+  labels:
+    app: heal-webhook
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: heal-webhook
+  template:
+    metadata:
+      labels:
+        app: heal-webhook
+    spec:
+      serviceAccountName: heal-webhook
+      containers:
+        - name: webhook
+          image: heal-webhook:local
+          imagePullPolicy: IfNotPresent
+          args:
+            - --listen=:8088
+            - --namespace=prd
+          ports:
+            - containerPort: 8088
+              name: http
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8088
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8088
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: heal-webhook
+  namespace: prd
+  labels:
+    app: heal-webhook
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8088
+      targetPort: 8088
+      name: http
+      protocol: TCP
+  selector:
+    app: heal-webhook

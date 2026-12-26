@@ -13,7 +13,7 @@
   - `scale`（已实现）：工单写 `factor`（如 `"1.5"` 扩容、`"0.5"` 缩容）或显式 `replicas`，通过 Deployment 的 `/scale` 子资源扩缩容；扩容至少 +1、缩容至少保留 1 副本、上限 100
   - `label`（已实现）：只改 Deployment 对象自身的 `metadata.labels`（如自愈加锁 `heal.daiyi.io/heal-lock=true`），不动 pod template、不触发滚动更新；`params.remove: "true"` 可清除标签；key 只允许 `heal.daiyi.io/` 前缀
 - **与 AIOps 解耦**：只认 CR 工单，不依赖 LLM；AIOps / Alertmanager / 人工都只是开单人之一（诊断结论由开单人写入参数）
-- **当前状态**：`rollback` / `scale` / `label` 均已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`previousTag=latest`；`scale` 扩容 `2→3`、缩容 `3→2`，`previousReplicas` 留痕；`label` 打标/解锁 `heal.daiyi.io/heal-lock`，`previousLabelValue` 留痕，pod template 未变）；2026-12-25 完成 20 次故障注入实验：**20/20 成功、平均执行 694 ms、平均 rollout 3495 ms、误动作 0、负向护栏 6/6 拦截**（见 [`docs/e2e-20.md`](docs/e2e-20.md)）
+- **当前状态**：`rollback` / `scale` / `label` 均已实现，`go build ./...` 与 `go test ./...` 全绿；2026-12-24 与 `k8s_cicd` 的 `prd/prd-app` 完成集群端到端验证（`nginx:latest → nginx:1.27`，`previousTag=latest`；`scale` 扩容 `2→3`、缩容 `3→2`，`previousReplicas` 留痕；`label` 打标/解锁 `heal.daiyi.io/heal-lock`，`previousLabelValue` 留痕，pod template 未变）；2026-12-25 完成 20 次故障注入实验：**20/20 成功、平均执行 694 ms、平均 rollout 3495 ms、误动作 0、负向护栏 6/6 拦截**（见 [`docs/e2e-20.md`](docs/e2e-20.md)）；2026-12-26 接入 Alertmanager webhook（L2），合成告警端到端演练 **5/5 PASS**（见 [`docs/e2e-webhook.md`](docs/e2e-webhook.md)）
 
 > 设计取舍、失败模式与实测细节见 [`docs/design.md`](docs/design.md)；CRD 字段与动作参数见 `api/v1alpha1/healaction_types.go`。
 
@@ -21,7 +21,10 @@
 
 ```mermaid
 flowchart LR
-    U[开单人<br/>Alertmanager / 人工 / k8s_cicd] -->|apply 工单| CR[HealAction CR<br/>spec: target + action]
+    P[Prometheus 告警规则] --> A[Alertmanager<br/>白名单路由]
+    A -->|POST /alerts| W[heal-webhook<br/>开单人，显式映射表]
+    U[人工 / k8s_cicd] -->|apply 工单| CR[HealAction CR<br/>spec: target + action]
+    W -->|Create CR| CR
     CR --> C[heal-operator Controller<br/>Reconcile list-watch]
     C -->|rollback| D1[Deployment<br/>patch 容器镜像]
     C -->|scale| D2[Deployment /scale 子资源<br/>factor 倍数或 replicas]
@@ -94,12 +97,34 @@ go run ./cmd/main.go
 bash hack/e2e-20-inject.sh
 ```
 
+## L2 告警联动（Alertmanager webhook）
+
+`cmd/webhook` + `internal/webhook` 是独立的「开单人」进程，部署在集群内 `prd/heal-webhook`（Deployment + Service + ServiceAccount/RBAC），只把白名单 firing 告警写成 `HealAction` CR，**不执行动作、不诊断、不读指标**。
+
+| alertname | severity | 动作 | 参数 |
+|---|---|---|---|
+| `HighErrorRate` | `warning` | `rollback` | `container=nginx, targetTag=1.27` |
+| `SlowAPIResponses` | `warning` | `scale` | `factor=1.5` |
+
+- **去重**：CR 名 `alert-<小写告警名>-<fingerprint 前 8 位>`，`AlreadyExists` 返回 200 跳过，防止 `repeat_interval` 重发时把 `scale` 反复放大。
+- **返回码**：忽略未知/resolved/重复返回 200，坏 JSON 400，创建失败 500（让 AM 重试）；AM 侧 `send_resolved: false`。
+- **演练**：`hack/e2e-webhook.sh` → [`docs/e2e-webhook.md`](docs/e2e-webhook.md)，run `20261226-173618`，**5/5 PASS**（firing 回滚 1.26→1.27、重复 fingerprint 幂等、resolved 不开单、非白名单忽略、firing 扩容 2→3）。
+
+```bash
+docker build -f Dockerfile.webhook -t heal-webhook:local .
+kubectl apply -f config/alert-webhook/webhook.yaml
+# Alertmanager 配置见 k8s_cicd/deploy/monitoring/06-alertmanager-config.yaml
+kubectl -n prd rollout restart deploy/heal-webhook deploy/alertmanager
+kubectl -n prd port-forward svc/alertmanager 9093:9093
+bash hack/e2e-webhook.sh
+```
+
 ## 局限（P0 刻意不做）
 
 - 只作用于 Deployment；不碰 StatefulSet / DaemonSet / Service / Ingress / PV / PVC。
-- 只实现 `rollback` / `scale` / `label`；未接 Alertmanager webhook，工单目前人工 apply（L2 计划在 P1）。
-- 不做 AI 诊断，LLM 不在执行路径；`targetTag` / `factor` / `key` 等参数由开单人显式写入。
-- 不接生产集群；20 次实验为小样本工程验收（不是统计显著性检验），故障注入用坏镜像 tag / 人为压副本 / 删改标签模拟，未接真实 Prometheus 告警；耗时口径不含告警检测与开单时间。
+- 只实现 `rollback` / `scale` / `label`；Alertmanager webhook 已接（L2 仅白名单 2 条告警、参数写死在映射表），未做 AI 诊断开单（L3）。
+- 不做 AI 诊断，LLM 不在执行路径；`targetTag` / `factor` / `key` 等参数由开单人显式写入（webhook 来自映射表，人工来自 sample YAML）。
+- 不接生产集群；20 次实验为小样本工程验收（不是统计显著性检验），故障注入用坏镜像 tag / 人为压副本 / 删改标签模拟；L2 演练用 AM `/api/v2/alerts` 合成告警，未接真实流量触发；耗时口径不含告警检测与开单时间。
 - `scale` 不识别 HPA（并发修改返回 `Conflict` 不重试）；无超时控制、多目标编排、TTL 自动清理。
 - `label` 只改 Deployment 对象 `metadata.labels`，不触发滚动更新、不摘流；下游消费（发版门禁 / 告警路由 / 网关灰度）未实现。
 - 无 finalizer / ownerReference / TTL；历史 CR 需手动清理（保留作审计）。
@@ -111,7 +136,7 @@ bash hack/e2e-20-inject.sh
 - `k8s_cicd` 的 `AppProject.app_name` / `namespace` → `spec.target.name` / `.namespace`；`DeployHistory` 上一个成功 `tag` → `spec.action.params.targetTag`（**显式写 tag**，不由本 Controller 查历史）；`alerts.yml` 的告警名 → `spec.alertName`。
 - 示例工单 `config/samples/heal_v1alpha1_healaction.yaml`（回滚）、`heal_v1alpha1_healaction_scale_up.yaml`（1.5 倍扩容）、`heal_v1alpha1_healaction_scale_down.yaml`（0.5 倍缩容）、`heal_v1alpha1_healaction_label.yaml`（自愈加锁）、`heal_v1alpha1_healaction_unlabel.yaml`（解锁）均指向 `k8s_cicd` 的演示 Deployment `prd/prd-app`（容器 `nginx`），用于 P0 端到端验证。
 - `label` 的联动点：`heal.daiyi.io/heal-lock=true` 作为发版门禁标记，将来 `k8s_cicd` 的发布流水线在 apply 前检查它，避免自愈期间被新版本覆盖。
-- 按 P0 红线，当前**只做契约层联动**，不改 `k8s_cicd` 的 Alertmanager / 后端代码；L2 告警 webhook、L3 控制台入口留到 P1/P2。
+- **L2 已打通**：`k8s_cicd` 的 `06-alertmanager-config.yaml` 增加 `heal-webhook` receiver 与白名单路由，告警可自动开 `HealAction` CR；L3 控制台入口与 AI 诊断开单留到 P1/P2。
 
 ## 快速开始
 
@@ -223,17 +248,20 @@ make undeploy
 
 ## 文件地图（哪些要动，哪些不用管）
 
-整个仓库约 60 个文件，绝大多数是 kubebuilder 自动生成的脚手架。**P0 阶段真正要动手的只有 5 个**，其余不用动、也不用懂。
+整个仓库大多数文件是 kubebuilder 自动生成的脚手架。核心手写文件如下，其余不用动、也不用懂。
 
-### 一、要亲手写的（5 个，核心）
+### 一、要亲手写的（核心）
 
 | 文件 | 作用 |
 |---|---|
 | `api/v1alpha1/healaction_types.go` | 定义 CRD 的 Spec / Status 字段 |
 | `internal/controller/healaction_controller.go` | 写 Reconcile 业务逻辑（干活的地方） |
 | `internal/controller/healaction_controller_test.go` | 写 fake-client 单测（≥3 个 case） |
-| `config/samples/heal_v1alpha1_healaction*.yaml` | 回滚 / 扩容 / 缩容三张真实工单，用于 `kubectl apply` 测试 |
-| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式）与实测事例；第 4 问待 20 次故障注入后填写 |
+| `internal/webhook/mapping.go`、`handler.go`、`handler_test.go` | L2 白名单映射表、Alertmanager webhook 开单逻辑与 httptest 单测 |
+| `cmd/webhook/main.go`、`Dockerfile.webhook`、`config/alert-webhook/webhook.yaml` | L2 接收器入口、镜像构建与集群内部署清单（SA/RBAC/Deployment/Service） |
+| `config/samples/heal_v1alpha1_healaction*.yaml` | 回滚 / 扩容 / 缩容 / 打标 / 解锁五张真实工单，用于 `kubectl apply` 测试 |
+| `docs/design.md` | 回答 5 个设计问题（含 ≥6 条失败模式）与实测事例，第 4 问已填 20 次实验结果 |
+| `docs/e2e-20.md`、`docs/e2e-webhook.md` | 20 次故障注入实验与 L2 合成告警演练的原始记录 |
 
 ### 二、自动生成、绝对不要手改（2 个）
 
@@ -244,9 +272,9 @@ make undeploy
 
 改完 `*_types.go` 必须重新生成；手改会被下次生成覆盖。
 
-### 三、程序入口（了解即可，P0 不用改）
+### 三、程序入口（了解即可）
 
-- `cmd/main.go`：启动入口，注册 scheme、启动 manager、运行 controller
+- `cmd/main.go`：controller 启动入口，注册 scheme、启动 manager、运行 Reconcile
 - `api/v1alpha1/groupversion_info.go`：声明 API 组版本 `heal.daiyi.io/v1alpha1`
 
 ### 四、`config/` 部署清单（基本不用动）
@@ -273,9 +301,10 @@ make undeploy
 
 - `hack/kubeconfig-local.kubeconfig`：连本机 `k8s-api-proxy` 集群的 kubeconfig，操作前 `export KUBECONFIG=...`
 - `hack/e2e-20-inject.sh`：20 次故障注入实验脚本，输出 `docs/e2e-20.md`
+- `hack/e2e-webhook.sh`：L2 合成告警端到端演练脚本，输出 `docs/e2e-webhook.md`
 - `hack/boilerplate.go.txt`：生成代码时附加的版权头
 
-> 一句话：`types.go`（定字段）→ 生成 → `controller.go`（写逻辑）+ `test.go`（单测）+ `design.md`（写设计）+ `sample.yaml`（填工单测试）；其余 55 个都是脚手架、生成物或部署配置。
+> 一句话：`types.go`（定字段）→ 生成 → `controller.go`（写执行逻辑）+ `internal/webhook/`（写开单逻辑）+ 两套单测 + `design.md`（写设计）+ `sample.yaml`（填工单测试）；其余多为脚手架、生成物或部署配置。
 
 ## 发布方式
 
